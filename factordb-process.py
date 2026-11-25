@@ -1,322 +1,316 @@
 #!/usr/bin/env python3
-import subprocess
-import os
-import io
-import time
-import requests
-import random
+"""factordbのPRPをCMのecpp-mpiで証明し、証明書をfactordbへ送る(2026-10の新API、JSON-RPC 2.0)。
+
+  候補の取得: primo_batch(証明書がまだ無いPRPを、桁数の小さい順に返す)
+  着手前の確認: get_number(まだPRPか、他のプロジェクトが予約していないか)
+  証明書の送信: upload_certificate(トークンのアカウントに記録される)
+
+複数台で動かすときは --partition で担当を分ける。fid % N が一致する候補だけを取るので、
+マシン間で連絡を取らなくても重複しない。例: 1台目 --partition 0/2、2台目 --partition 1/2
+APIの規則: 毎秒数件・同時3本まで。429が返ったら待つ。idを1つずつ辿らない。
+"""
 import argparse
-import sqlite3
+import contextlib
 import logging
+import os
+import pathlib
+import random
+import re
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
 
-# === 設定項目 ===
-DEFAULT_CORES = 8                                      # MPIで使用する物理コア数(--coresで上書き可能)
-MIN_DIGITS = 300                                       # 対象の最小桁数
-CM_ECPP_PATH = "/usr/local/cm-0.4.4/bin/ecpp-mpi"      # cm-ecppのコマンドパス
-DB_FILE = "factordb_tasks.db"                          # データベースファイル名
-AUTOLOAD_FILE = "autoload.txt"                         # あったら読み込むファイル
-# ===============
-# = グローバル変数 =
-logger = logging.getLogger(__name__)
-# ===============
+import requests
 
+RPC_URL = "https://factordb.com/rpc"
+USER_AGENT = "factordb-ecpp/1.0"
+TOKEN_FILE = pathlib.Path.home() / ".config/factordb/token"
+DEFAULT_MIN_DIGITS = 3184
+DEFAULT_CORES = 8
+DEFAULT_POOL = 200      # 候補を一度に取る件数。この中から無作為に選ぶ(他の証明者とぶつかりにくくする)
+DEFAULT_ECPP = "ecpp-mpi"
 
-# データベースの初期化
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    # タスク管理兼ログテーブル
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS tasks (
-            serial_num INTEGER PRIMARY KEY,
-            prp_number TEXT NOT NULL,
-            digits INTEGER NOT NULL,
-            status TEXT NOT NULL,          -- 'running', 'completed', 'failed'
-            elapsed_seconds REAL,
-            updated_at TEXT NOT NULL
-        )
-    ''')
-    conn.commit()
-    conn.close()
+logger = logging.getLogger("factordb-process")
 
 
-# 未完了（中断された）タスクを取得する
-def get_interrupted_task():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("SELECT serial_num, prp_number, digits FROM tasks"
-                   " WHERE status = 'running' LIMIT 1")
-    row = cursor.fetchone()
-    conn.close()
-    return row
+class RpcError(Exception):
+    """サーバーがJSON-RPCのerrorを返した(再試行しても変わらない)。"""
+
+    def __init__(self, code, message):
+        super().__init__(f"{message} (code {code})")
+        self.code = code
 
 
-# タスクを新規登録、または更新する
-def save_task(serial_num, prp_number, digits, status, elapsed=None):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO tasks (serial_num, prp_number, digits, status,
-        elapsed_seconds, updated_at)
-        VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
-        ON CONFLICT(serial_num) DO UPDATE SET
-            status = excluded.status,
-            elapsed_seconds = excluded.elapsed_seconds,
-            updated_at = excluded.updated_at
-    ''', (serial_num, prp_number, digits, status, elapsed))
-    conn.commit()
-    conn.close()
+class Rpc:
+    def __init__(self, token=None):
+        self.session = requests.Session()
+        self.session.headers["User-Agent"] = USER_AGENT
+        self.token = token
+        self._last = 0.0
+
+    def call(self, method, params, auth=False, timeout=120, tries=8):
+        headers = {}
+        if auth and self.token:
+            headers["X-Fdb-User-Token"] = self.token
+        delay = 30
+        for attempt in range(1, tries + 1):
+            time.sleep(max(0.0, self._last + 1.0 - time.monotonic()))
+            try:
+                r = self.session.post(RPC_URL, headers=headers, timeout=timeout,
+                                      json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                self._last = time.monotonic()
+                if r.status_code == 429 or r.status_code >= 500:
+                    raise requests.HTTPError(f"HTTP {r.status_code}")
+                body = r.json()
+            except (requests.RequestException, ValueError) as e:
+                self._last = time.monotonic()
+                if attempt == tries:
+                    raise
+                logger.warning("%s に失敗 (%s)。%d秒後に再試行します (%d/%d)", method, e, delay, attempt, tries)
+                time.sleep(delay)
+                delay = min(delay * 2, 900)
+                continue
+            if body.get("error"):
+                raise RpcError(body["error"].get("code"), body["error"].get("message"))
+            return body["result"]
 
 
-# 最新の連番を取得する（引数がない場合のデフォルト用）
-def get_latest_serial_num():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute("SELECT MAX(serial_num) FROM tasks")
-    row = cursor.fetchone()
-    conn.close()
-    return row[0] if row[0] is not None else None
+class Tasks:
+    """状態: running(計算中・中断) / proved(証明書あり・未送信) / uploaded / failed / skipped"""
+
+    def __init__(self, path):
+        self.path = path
+        with self._open() as c:
+            c.execute("""create table if not exists tasks (
+                fid integer primary key, digits integer not null, number text not null, term text,
+                status text not null, elapsed_seconds real, note text, updated_at text not null)""")
+
+    @contextlib.contextmanager
+    def _open(self):
+        c = sqlite3.connect(self.path)
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
+
+    def add(self, fid, digits, number, term, status, note=None):
+        with self._open() as c:
+            c.execute("insert into tasks values(?,?,?,?,?,null,?,datetime('now','localtime'))",
+                      (fid, digits, number, term, status, note))
+
+    def set(self, fid, status, elapsed=None, note=None):
+        with self._open() as c:
+            c.execute("""update tasks set status=?, elapsed_seconds=coalesce(?,elapsed_seconds),
+                         note=coalesce(?,note), updated_at=datetime('now','localtime') where fid=?""",
+                      (status, elapsed, note, fid))
+
+    def known(self):
+        with self._open() as c:
+            return {r[0] for r in c.execute("select fid from tasks")}
+
+    def with_status(self, status):
+        with self._open() as c:
+            return c.execute("select fid,digits,number,term from tasks where status=? order by updated_at",
+                             (status,)).fetchall()
 
 
-# Factordbから1件だけPRPを取得する
-def get_single_prp(min_dig):
-    random_start = random.randint(0, 20)
-    logger.debug(f"start={random_start}")
-    url = f"https://factordb.com/listtype.php?t=1&mindig={min_dig}&perpage=1&start={random_start}&download=1"
-    try:
-        response = requests.get(url, timeout=10)
-        if response.status_code == 200:
-            lines = response.text.strip().split('\n')
-            if lines and lines[0].isdigit():
-                return lines[0]
-    except Exception:
-        logger.exception("ダウンロード失敗")
-    return None
+def prefix(fid, digits):
+    return f"{fid}-cert{digits}"
 
 
-# Factordbに証明結果をアップロードする
-def upload_proof(cert_content):
-    url = "https://factordb.com/uploadcert.php"
-    payload = {'cert': ('proof.primo', io.StringIO(cert_content), 'text/plain')}
-    session_id = os.environ.get("FDB_SESSION_ID")
-    cookies = {'fdbuser': session_id} if session_id else {}
-    if not session_id:
-        logger.warning("環境変数 FDB_SESSION_ID が設定されていません。匿名として送信します。")
+def primo_matches(path, number):
+    """証明書のNが対象の数と一致するか(取り違えの送信を防ぐ)。"""
+    m = re.search(r"^N\s*=\s*(?:0x|\$)([0-9A-Fa-f]+)\s*$", path.read_text(), re.M)
+    return bool(m) and int(m.group(1), 16) == int(number)
 
-    try:
-        response = requests.post(url, files=payload, cookies=cookies, timeout=20)
-        if response.status_code == 200:
-            logger.info("factordbへのアップロードに成功しました。")
-            return True
-        else:
-            logger.warning(f"アップロードのステータスコードが異常です: {response.status_code}")
-    except Exception:
-        logger.exception("アップロード失敗")
-    return False
+
+class Worker:
+    def __init__(self, args, rpc, tasks):
+        self.a, self.rpc, self.tasks = args, rpc, tasks
+        self.child = None
+        self.stop = False
+        signal.signal(signal.SIGTERM, self._on_signal)
+        signal.signal(signal.SIGINT, self._on_signal)
+
+    def _on_signal(self, *_):
+        # 計算を止めて終わる。状態はrunningのままなので、次の起動でチェックポイントから再開する
+        self.stop = True
+        if self.child and self.child.poll() is None:
+            os.killpg(self.child.pid, signal.SIGTERM)
+
+    def sleep(self, seconds):
+        end = time.monotonic() + seconds
+        while not self.stop and time.monotonic() < end:
+            time.sleep(min(1.0, end - time.monotonic()) if end > time.monotonic() else 0)
+
+    def pick(self):
+        k, n = self.a.partition
+        nums = self.rpc.call("primo_batch", {"digits": self.a.min_digits, "count": self.a.pool})["numbers"]
+        known = self.tasks.known()
+        mine = [x for x in nums if x["fid"] % n == k and x["fid"] not in known]
+        logger.info("候補%d件のうち、担当(%d/%d)で未着手は%d件", len(nums), k, n, len(mine))
+        random.shuffle(mine)
+        for x in mine[:10]:
+            fid, number = x["fid"], str(int(x["hex"], 16))
+            info = self.rpc.call("get_number", {"target": {"id": fid}, "detail": 1})
+            if info.get("status") != "PRP":
+                logger.info("fid %d は%sになっているので飛ばします", fid, info.get("status"))
+                self.tasks.add(fid, x["digits"], number, x.get("term"), "skipped", f"status={info.get('status')}")
+                continue
+            if any(p.get("reservations") for p in info.get("projects") or []):
+                logger.info("fid %d は予約の仕組みがある他のプロジェクトの数なので飛ばします: %s", fid, info["projects"])
+                self.tasks.add(fid, x["digits"], number, x.get("term"), "skipped", "project reservations")
+                continue
+            if len(number) != x["digits"]:
+                raise RuntimeError(f"fid {fid}: 桁数が合いません ({len(number)} != {x['digits']})")
+            self.tasks.add(fid, x["digits"], number, x.get("term"), "running")
+            return fid, x["digits"], number, x.get("term")
+        return None
+
+    def prove(self, fid, digits, number):
+        name = prefix(fid, digits)
+        for suffix in (".cert1", ".cert2"):      # 空のチェックポイントを渡すとCMは何もせず終わる
+            p = pathlib.Path(name + suffix)
+            if p.exists() and p.stat().st_size == 0:
+                logger.warning("空のチェックポイント %s を消します", p)
+                p.unlink()
+        cmd = ["mpirun", "-np", str(self.a.cores), self.a.ecpp, "-c", "-g", "-t", "-f", name, "-n", number]
+        if self.a.nice:
+            cmd = ["nice", "-n", str(self.a.nice), *cmd]
+        logger.info("ECPP開始: fid %d (%d桁、%dプロセス)", fid, digits, self.a.cores)
+        start = time.time()
+        with open(name + ".log", "ab") as log:
+            self.child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                          start_new_session=True)
+            if self.stop:
+                os.killpg(self.child.pid, signal.SIGTERM)
+            rc = self.child.wait()
+        elapsed = time.time() - start
+        if self.stop:
+            logger.info("停止の指示で中断しました。次回、チェックポイントから再開します")
+            return False
+        cert = pathlib.Path(name + ".primo")
+        if not cert.exists() or cert.stat().st_size == 0:
+            logger.error("証明書 %s ができませんでした (rc=%d、%.0f秒)。%s.log を確認してください", cert, rc, elapsed, name)
+            self.tasks.set(fid, "failed", elapsed, f"rc={rc}")
+            return None
+        if not primo_matches(cert, number):
+            self.tasks.set(fid, "failed", elapsed, "証明書のNが一致しない")
+            logger.error("%s のNが対象と一致しません。送信しません", cert)
+            return None
+        logger.info("証明書ができました: fid %d (%d桁、%.0f秒、%d バイト)", fid, digits, elapsed, cert.stat().st_size)
+        self.tasks.set(fid, "proved", elapsed)
+        for suffix in (".cert1", ".cert2", ""):
+            pathlib.Path(name + suffix).unlink(missing_ok=True)
+        return True
+
+    def upload_pending(self):
+        if not self.a.upload:
+            return
+        for fid, digits, number, _ in self.tasks.with_status("proved"):
+            if self.stop:
+                return
+            cert = pathlib.Path(prefix(fid, digits) + ".primo")
+            if not cert.exists() or not primo_matches(cert, number):
+                self.tasks.set(fid, "failed", note="証明書が無い、またはNが一致しない")
+                logger.error("fid %d: 送る証明書がありません", fid)
+                continue
+            try:
+                res = self.rpc.call("upload_certificate", {"data": cert.read_text()}, auth=True, timeout=600)
+            except (RpcError, requests.RequestException, ValueError) as e:
+                # 状態はprovedのまま。次の周回でもう一度送る
+                logger.error("fid %d: 送信できませんでした: %s", fid, e)
+                continue
+            if res.get("ok"):
+                logger.info("送信しました: fid %d %s", fid, res)
+                self.tasks.set(fid, "uploaded")
+            else:
+                logger.error("fid %d: サーバーが受け付けませんでした: %s", fid, res)
+
+    def run(self):
+        self.upload_pending()
+        failures = 0
+        while not self.stop:
+            running = self.tasks.with_status("running")
+            task = running[0] if running else None
+            if task:
+                logger.info("中断していた計算を再開します: fid %d (%d桁)", task[0], task[1])
+            else:
+                try:
+                    task = self.pick()
+                except (RpcError, requests.RequestException, ValueError) as e:
+                    logger.error("候補を取得できませんでした: %s", e)
+                    self.sleep(300)
+                    continue
+                if task is None:
+                    logger.warning("担当の候補がありません。10分待ちます")
+                    self.sleep(600)
+                    continue
+            ok = self.prove(*task[:3])
+            if self.stop:
+                break
+            self.upload_pending()
+            failures = 0 if ok else failures + 1
+            if failures >= 3:
+                logger.error("3件続けて失敗したので止めます")
+                return 1
+            if self.a.once:
+                return 0 if ok else 1
+            self.sleep(10)
+        return 0
+
+
+def partition(s):
+    m = re.fullmatch(r"(\d+)/(\d+)", s)
+    if not m or not int(m[1]) < int(m[2]):
+        raise argparse.ArgumentTypeError("K/N の形 (0 <= K < N) で指定してください。例: 0/2")
+    return int(m[1]), int(m[2])
 
 
 def main():
-    # コマンドライン引数の解析
-    parser = argparse.ArgumentParser(description="Factordb ECPP SQLite3 Automation Script")
-    parser.add_argument('--start-num', type=int, help="新規開始時の連番。指定がない場合はDBの続きから自動再開します。")
-    parser.add_argument(
-        '--cores',
-        type=int,
-        default=DEFAULT_CORES,
-        help=f"mpirunに渡すプロセス数。既定は{DEFAULT_CORES}。"
-             "素数探索など他の計算と同時に回すときに絞る用途を想定している。",
-    )
-    parser.add_argument(
-        '--once',
-        action='store_true',
-        help="1件処理したら終了する。指定しない場合は連続して次の連番へ進む。",
-    )
-    parser.add_argument(
-        '--log-level',
-        default='INFO',
-        choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
-        help="ログの出力レベル。デフォルトはINFO。詳細調査時はDEBUGを指定してください。",
-    )
-    args = parser.parse_args()
-
-    if args.cores < 1:
-        parser.error(f"--cores は1以上を指定してください: {args.cores}")
-
-    logging.basicConfig(
-        level=getattr(logging, args.log_level),
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[
-            logging.StreamHandler(),               # コンソールに出力
-            logging.FileHandler("ecpp_task.log"),   # ファイルにも出力
-        ],
-    )
-    init_db()
-
-    tmp_dir = os.environ.get("CM_ECPP_TMPDIR")
-    if tmp_dir:
-        if not os.path.exists(tmp_dir):
-            try:
-                # 中間ディレクトリも含めて一括作成 (mkdir -p と同じ)
-                os.makedirs(tmp_dir, exist_ok=True)
-                logger.info(f"CM_ECPP_TMPDIR で指定されたディレクトリを作成しました: {tmp_dir}")
-            except Exception:
-                logger.warning(f"ディレクトリ {tmp_dir} の作成に失敗しました", exc_info=True)
-        else:
-            logger.info(f"CM_ECPP_TMPDIR ディレクトリは既に存在します: {tmp_dir}")
-
-    logger.info("Factordb ECPP 自動化タスク（SQLite3管理版）を開始します。")
-
-    # 1. まず前回中断されたタスク（status='running'）がないか確認
-    interrupted = get_interrupted_task()
-
-    if interrupted:
-        current_num, prp, digits = interrupted
-        # 中断タスクがあっても、それに対応するチェックポイントファイル(.cert1 / .cert2)が
-        # 中身を伴って存在するか確認する。存在するだけで中身が空のものを渡すとCMは
-        # 数秒で何もせず終了し、.primoが生成されないまま'failed'になる(2026-09-20の6210)。
-        expected_prefix = f"{current_num}-cert{digits}"
-        usable_checkpoint = next(
-            (f"{expected_prefix}{suffix}" for suffix in (".cert2", ".cert1")
-             if os.path.exists(f"{expected_prefix}{suffix}")
-             and os.path.getsize(f"{expected_prefix}{suffix}") > 0),
-            None,
-        )
-        if usable_checkpoint:
-            logger.info(
-                f"[★レジューム] 前回の未完了タスクをDBから復元しました。連番: {current_num} ({digits}桁) "
-                f"チェックポイント: {usable_checkpoint} "
-                f"({os.path.getsize(usable_checkpoint):,} バイト)"
-            )
-            goto_calc = True
-        else:
-            # 空のチェックポイントが残っているとCMが即死するので、消してから次へ進む
-            for suffix in (".cert1", ".cert2"):
-                stale = f"{expected_prefix}{suffix}"
-                if os.path.exists(stale) and os.path.getsize(stale) == 0:
-                    logger.warning(f"空のチェックポイント {stale} を削除します。")
-                    os.remove(stale)
-            logger.warning(
-                f"DB上は連番 {current_num} が実行中ですが、使えるCMのチェックポイントファイルが"
-                "見つかりません(存在しないか、中身が空)。"
-                "安全のため、この連番のステータスを 'failed' に変更して次へ進みます。"
-            )
-            save_task(current_num, prp, digits, 'failed')
-            goto_calc = False
-    else:
-        goto_calc = False
-
-    # 2. 中断タスクがない場合、次の連番を決定する
-    if not goto_calc:
-        if args.start_num is not None:
-            current_num = args.start_num
-        else:
-            latest_db_num = get_latest_serial_num()
-            if latest_db_num is not None:
-                current_num = latest_db_num + 1
-                logger.info(f"DBの履歴から自動的に次の連番 {current_num} を選択しました。")
-            else:
-                current_num = 5800
-                logger.info(f"履歴がありません。デフォルトの連番 {current_num} から開始します。")
-
-    # ★ スキップしたい連番のセットを定義
-    SKIP_NUMBERS = {6062, 6242, 6267}
-
-    while True:
-        # ★ ここでチェック：もし現在の番号がスキップ対象なら、DBに記録してインクリメント
-        while current_num in SKIP_NUMBERS:
-            logger.info(f"連番 {current_num} は手動生成済みのためスキップします。")
-            save_task(current_num, "SKIPPED_MANUAL", MIN_DIGITS, 'completed', 0)
-            current_num += 1
-            # スキップした後は goto_calc を False に戻して新規ダウンロードさせる
-            goto_calc = False
-        # 新しい数をダウンロードするフェーズ
-
-        if not goto_calc:
-            prp = None
-
-            if os.path.isfile(AUTOLOAD_FILE) and os.access(AUTOLOAD_FILE, os.R_OK):
-                logger.info(f"ファイル{AUTOLOAD_FILE}を検知しました。")
-                with open(AUTOLOAD_FILE, encoding='utf-8') as f:
-                    line = f.readline().strip()
-                    if line.isdigit():
-                        prp = line
-                        logger.info(f"ファイル{AUTOLOAD_FILE}の読み込みに成功したので削除します。")
-                        os.remove(AUTOLOAD_FILE)
-
-            if not prp:
-                logger.info(f"--- {MIN_DIGITS}桁以上のPRPを1件取得中 (startランダム) ---")
-                prp = get_single_prp(MIN_DIGITS)
-
-            if not prp:
-                logger.warning("対象のPRPが見つからないか、エラーが発生しました。30秒後に再試行します。")
-                time.sleep(30)
-                continue
-
-            digits = len(prp)
-            logger.info(f"ターゲットを取得しました（{digits} 桁）")
-
-            # 計算開始前にステータスを 'running' としてDBに記録
-            save_task(current_num, prp, digits, 'running')
-
-        # 2回目以降のループは通常通りダウンロードを行わせる
-        goto_calc = False
-
-        # 出力ファイル名
-        output_file = f"{current_num}-cert{digits}"
-
-        # perf record -g --
-        # CM (MPI版) の実行
-        cmd = [
-            "mpirun", "-np", str(args.cores), CM_ECPP_PATH,
-            "-c", "-g", "-t", "-f", output_file, "-n", prp
-        ]
-
-        logger.info(f"ECPP-MPIを実行中... (ファイル名: {output_file}, コア数: {args.cores})")
-        start_time = time.time()
-
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        elapsed = time.time() - start_time
-
-        logger.info(f"計算終了。所要時間: {elapsed:.2f} 秒")
-
-        # 証明書ファイル（.primo）の確認とアップロード
-        cert_file = f"{output_file}.primo"
-
-        if os.path.exists(cert_file):
-            with open(cert_file, "r") as f:
-                cert_content = f.read()
-
-            logger.info("証明書を factordb に送信しています...")
-            upload_proof(cert_content)
-
-            # DBのステータスを 'completed'（完了）に更新し、かかった時間を記録
-            save_task(current_num, prp, digits, 'completed', elapsed)
-
-            # CMの中間チェックポイントファイルを掃除（本家仕様通り、成功後は不要なため）
-            for suffix in [".cert1", ".cert2", ""]:
-                if os.path.exists(f"{output_file}{suffix}"):
-                    os.remove(f"{output_file}{suffix}")
-
-            # 次の連番へ
-            current_num += 1
-
-            if args.once:
-                logger.info("--once が指定されているため、1件処理して終了します。")
-                break
-        else:
-            logger.error(
-                f"証明書ファイル ({cert_file}) が生成されませんでした。\n"
-                f"--- STDOUT ---\n{result.stdout}\n"
-                f"--- STDERR ---\n{result.stderr}"
-            )
-            # エラー時はDBのステータスを 'failed' にして、ループを抜けて終了します
-            save_task(current_num, prp, digits, 'failed', elapsed)
-            break
-
-        logger.info("次のタスクまで10秒待機します...")
-        time.sleep(10)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--partition", type=partition, default=(0, 1), metavar="K/N", help="担当の分割 (既定 0/1 = 全部)")
+    p.add_argument("--min-digits", type=int, default=DEFAULT_MIN_DIGITS)
+    p.add_argument("--pool", type=int, default=DEFAULT_POOL, help=f"一度に取る候補の件数 (既定 {DEFAULT_POOL})")
+    p.add_argument("--cores", type=int, default=DEFAULT_CORES, help=f"mpirunのプロセス数 (既定 {DEFAULT_CORES})")
+    p.add_argument("--nice", type=int, default=0)
+    p.add_argument("--ecpp", default=os.environ.get("ECPP_MPI", DEFAULT_ECPP))
+    p.add_argument("--workdir", type=pathlib.Path, default=pathlib.Path("."), help="証明書・DB・ログの置き場所")
+    p.add_argument("--no-upload", dest="upload", action="store_false", help="証明だけして送らない (後で送れる)")
+    p.add_argument("--anonymous", action="store_true", help="トークン無しで送る")
+    p.add_argument("--upload-only", action="store_true", help="未送信の証明書を送って終わる")
+    p.add_argument("--once", action="store_true", help="1件で終わる")
+    p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    args = p.parse_args()
+    if args.cores < 1 or args.pool < 1:
+        p.error("--cores と --pool は1以上を指定してください")
+    if args.upload_only and not args.upload:
+        p.error("--upload-only と --no-upload は同時に指定できません")
+    args.workdir.mkdir(parents=True, exist_ok=True)
+    os.chdir(args.workdir)
+    logging.basicConfig(level=args.log_level, format="%(asctime)s [%(levelname)s] %(message)s",
+                        handlers=[logging.StreamHandler(), logging.FileHandler("ecpp_task.log")])
+    tmp = os.environ.get("CM_ECPP_TMPDIR")      # CMの前計算(類数・素数階乗)の置き場所。/tmpだと再起動で消える
+    if tmp:
+        os.makedirs(tmp, exist_ok=True)
+    token = None
+    if args.upload and not args.anonymous:
+        try:
+            token = TOKEN_FILE.read_text().strip()
+        except OSError:
+            pass
+        if not token:
+            p.error(f"トークンがありません: {TOKEN_FILE} (--no-upload か --anonymous も使えます)")
+    tasks = Tasks("ecpp_tasks.db")
+    worker = Worker(args, Rpc(token), tasks)
+    if args.upload_only:
+        worker.upload_pending()
+        return 0
+    return worker.run()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
