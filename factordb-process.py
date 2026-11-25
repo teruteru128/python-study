@@ -31,6 +31,7 @@ DEFAULT_MIN_DIGITS = 3184
 DEFAULT_CORES = 8
 DEFAULT_POOL = 200      # 候補を一度に取る件数。この中から無作為に選ぶ(他の証明者とぶつかりにくくする)
 DEFAULT_ECPP = "ecpp-mpi"
+EXIT_REPEATED_FAILURE = 3   # systemdのRestartPreventExitStatusに指定し、失敗の繰り返しで再起動させない
 
 logger = logging.getLogger("factordb-process")
 
@@ -127,6 +128,14 @@ def primo_matches(path, number):
     return bool(m) and int(m.group(1), 16) == int(number)
 
 
+def check_passed(log, offset):
+    """今回の実行で書かれたログに、ecpp-mpi -c の検証成功が記録されているか。"""
+    with open(log, "rb") as f:
+        f.seek(offset)
+        results = re.findall(rb"^Time for ECPP check \((true|false)\)", f.read(), re.M)
+    return bool(results) and results[-1] == b"true"
+
+
 class Worker:
     def __init__(self, args, rpc, tasks):
         self.a, self.rpc, self.tasks = args, rpc, tasks
@@ -183,6 +192,7 @@ class Worker:
         logger.info("ECPP開始: fid %d (%d桁、%dプロセス)", fid, digits, self.a.cores)
         start = time.time()
         with open(name + ".log", "ab") as log:
+            offset = log.seek(0, os.SEEK_END)
             self.child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                           start_new_session=True)
             if self.stop:
@@ -197,13 +207,17 @@ class Worker:
             logger.error("証明書 %s ができませんでした (rc=%d、%.0f秒)。%s.log を確認してください", cert, rc, elapsed, name)
             self.tasks.set(fid, "failed", elapsed, f"rc={rc}")
             return None
+        if not check_passed(name + ".log", offset):
+            self.tasks.set(fid, "failed", elapsed, f"-cの検証がtrueでない (rc={rc})")
+            logger.error("%s は -c の検証を通っていません (rc=%d)。送信しません", cert, rc)
+            return None
         if not primo_matches(cert, number):
             self.tasks.set(fid, "failed", elapsed, "証明書のNが一致しない")
             logger.error("%s のNが対象と一致しません。送信しません", cert)
             return None
         logger.info("証明書ができました: fid %d (%d桁、%.0f秒、%d バイト)", fid, digits, elapsed, cert.stat().st_size)
         self.tasks.set(fid, "proved", elapsed)
-        for suffix in (".cert1", ".cert2", ""):
+        for suffix in (".cert1", ".cert2"):      # 拡張子無し(PARI形式)はecpp-checkでの再検証用に残す
             pathlib.Path(name + suffix).unlink(missing_ok=True)
         return True
 
@@ -256,7 +270,7 @@ class Worker:
             failures = 0 if ok else failures + 1
             if failures >= 3:
                 logger.error("3件続けて失敗したので止めます")
-                return 1
+                return EXIT_REPEATED_FAILURE
             if self.a.once:
                 return 0 if ok else 1
             self.sleep(10)
