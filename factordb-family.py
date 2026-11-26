@@ -8,6 +8,9 @@ factordb-factor.py (ランダムな合成数のSIQS) の、yafu出力の解析�
   3. 積と素数性を検証して factored にする
   4. --upload-flag のファイルがあるときだけ factordb に報告する (無い間は factored のまま溜める)
 
+順番: 中断中の数 → 未着手の数にECMの前処理だけ (割れれば報告、部分的な因数も報告して pretested に)
+→ pretested の数を指数の小さい順に SNFS/GNFS。ECMで済む数が先に片付き、重い数が見えやすくなる。
+
 SIGTERM/SIGINT で止めると、次の起動で yafu が nfs.dat から続ける (-R)。ECMの前処理はやり直す。
 終了コード: 0 範囲を終えた / 3 2件続けて失敗した
 """
@@ -101,10 +104,16 @@ class Runner:
             time.sleep(1)
         return out
 
+    def known_x(self):
+        with ff._db(self.a.db) as c:
+            return {int(m[1]) for (note,) in c.execute("select note from tasks where note like '%x=%'")
+                    for m in [re.search(r"x=(\d+)", note)] if m}
+
     def pick(self):
-        known = ff.known_fids(self.a.db)
+        # 部分的な因数を報告すると残りに新しいidが付くので、idだけでなく指数でも重複を避ける
+        known, xs = ff.known_fids(self.a.db), self.known_x()
         for x, fid, _ in self.family():
-            if fid in known:
+            if fid in known or x in xs:
                 continue
             n = ff.usable_number(fid)
             time.sleep(1)
@@ -141,8 +150,8 @@ class Runner:
             f.seek(offset)
             return parse(f.read().decode(errors="replace"))
 
-    def factor(self, wd, n, x):
-        """[(種類, 値), ...]。止められたら空。"""
+    def factor(self, wd, n, x, ecm_only=False):
+        """[(種類, 値), ...]。止められたら空。ecm_only なら前処理だけで、割れ残りは ("C", 値) で返す。"""
         self.prepare(wd)
         expr = self.a.expr.replace("x", str(x))
         eq = 0.56 * math.log10(evaluate(expr)) + 30     # SNFSの難易度のGNFS換算
@@ -162,6 +171,8 @@ class Runner:
                 return []
             state.write_text(json.dumps([[k, str(v)] for k, v in facs]))
             (wd / "nfs.job").unlink(missing_ok=True)
+        if ecm_only:
+            return [(k, int(v)) for k, v in json.loads(state.read_text())]
         out = []
         for k, v in [(k, int(v)) for k, v in json.loads(state.read_text())]:
             if k == "P":
@@ -184,6 +195,19 @@ class Runner:
                 return []
             out += facs
         return out
+
+    def report_partial(self, serial, fid, facs):
+        """前処理で見つかった素因数だけを報告する (残りは合成数のまま)。"""
+        if not os.path.exists(self.a.upload_flag):
+            return
+        ps = [str(v) for k, v in facs if k == "P"]
+        token = ff.load_token(self.a.token_file)
+        try:
+            res = ff.rpc("report_factors", {"target": {"id": fid}, "factors": ps,
+                                            "credit": token is not None and not self.a.no_credit}, token=token)
+            logger.info("連番%d: 部分的な因数を報告: status=%s credited=%s", serial, res.get("status"), res.get("credited"))
+        except Exception as e:      # 後でFFを報告すれば同じ因数も入るので、失敗しても続ける
+            logger.error("連番%d: 部分的な因数を報告できませんでした: %s", serial, e)
 
     def report_pending(self):
         if not os.path.exists(self.a.upload_flag):
@@ -209,10 +233,13 @@ class Runner:
         while not self.stop:
             self.report_pending()
             running = ff.get_tasks(self.a.db, "running")
+            ecm_only = False
             if running:
                 t = running[0]
                 serial, fid, n = t["serial_num"], t["fid"], int(t["n"])
                 x = int(re.search(r"x=(\d+)", t["note"])[1])
+                # 前処理の途中で止めたもの(pretest.jsonが無い)は、前処理だけで止める
+                ecm_only = self.a.ecm_first and not (pathlib.Path(self.a.workdir) / f"{serial}-{fid}" / "pretest.json").exists()
                 logger.info("中断していた分解を再開します: 連番%d (fid %d、%d桁)", serial, fid, t["digits"])
             else:
                 try:
@@ -221,20 +248,31 @@ class Runner:
                     logger.error("一覧を取得できませんでした: %s。5分待ちます", e)
                     self.sleep(300)
                     continue
+                pre = sorted(ff.get_tasks(self.a.db, "pretested"), key=lambda t: int(re.search(r"x=(\d+)", t["note"])[1]))
+                if p is None and pre:
+                    t = pre[0]
+                    serial, fid, n = t["serial_num"], t["fid"], int(t["n"])
+                    x = int(re.search(r"x=(\d+)", t["note"])[1])
+                    ff.update_task(self.a.db, serial, "running")
+                    logger.info("本処理: x=%d fid %d (%d桁) 連番%d", x, fid, t["digits"], serial)
+                    p = False
                 if p is None:
                     logger.info("範囲 %d〜%d に未着手の合成数がありません。終わります", self.a.start, self.a.end)
                     self.report_pending()
                     if self.a.done_flag:
                         pathlib.Path(self.a.done_flag).touch()
                     return 0
-                x, fid, n = p
-                serial = ff.new_task(self.a.db, fid, n, len(str(n)))
-                ff.update_task(self.a.db, serial, "running", note=f"x={x}")
-                logger.info("着手: x=%d fid %d (%d桁) 連番%d", x, fid, len(str(n)), serial)
+                if p:
+                    x, fid, n = p
+                    serial = ff.new_task(self.a.db, fid, n, len(str(n)))
+                    ff.update_task(self.a.db, serial, "running", note=f"x={x}")
+                    ecm_only = self.a.ecm_first
+                    logger.info("着手%s: x=%d fid %d (%d桁) 連番%d", "(ECMだけ)" if ecm_only else "", x, fid,
+                                len(str(n)), serial)
             wd = pathlib.Path(self.a.workdir) / f"{serial}-{fid}"
             start = time.time()
             try:
-                facs = self.factor(wd, n, x)
+                facs = self.factor(wd, n, x, ecm_only)
             except RuntimeError as e:
                 logger.error("%s", e)
                 facs = []
@@ -242,6 +280,14 @@ class Runner:
                 logger.info("停止の指示で中断しました。次回、続きから再開します")
                 break
             elapsed = time.time() - start
+            if ecm_only and facs and any(k == "C" for k, _ in facs):
+                ff.update_task(self.a.db, serial, "pretested", elapsed=elapsed)
+                rest = max(len(str(v)) for k, v in facs if k == "C")
+                logger.info("ECMで割れ残り: 連番%d x=%d %s (%.0f秒)", serial, x,
+                            " × ".join(f"{k}{len(str(v))}" for k, v in facs), elapsed)
+                if any(k == "P" for k, _ in facs):
+                    self.report_partial(serial, fid, facs)
+                continue
             if not facs or any(k == "C" for k, _ in facs) or not ff.verify(n, facs):
                 ff.update_task(self.a.db, serial, "failed", elapsed=elapsed, note="yafuの結果が不完全")
                 logger.error("連番%d: 分解に失敗しました。%s/yafu.out を確認", serial, wd)
@@ -275,6 +321,8 @@ def main():
     p.add_argument("--wait-unit", help="このsystemd userユニットが終わるまで待ってから始める")
     p.add_argument("--stop-unit", help="始めるときにdisable --nowするユニット")
     p.add_argument("--done-flag", help="範囲を終えたときに作るファイル")
+    p.add_argument("--no-ecm-first", dest="ecm_first", action="store_false",
+                   help="未着手の数を1件ずつ最後まで分解する (既定は全部にECMをかけてからSNFS)")
     p.add_argument("--once", action="store_true")
     p.add_argument("--no-credit", action="store_true")
     p.add_argument("--token-file")
