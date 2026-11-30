@@ -128,6 +128,27 @@ def primo_matches(path, number):
     return bool(m) and int(m.group(1), 16) == int(number)
 
 
+STUCK_STEPS = 30   # 1段階目でこの段数続けて数が減らなければ、詰まったとみなして打ち切る
+STUCK_CHECK_SECONDS = 60
+
+
+def stuck_size(log, offset):
+    """今回の実行のログで、最後の STUCK_STEPS 段のあいだ数が小さくなっていなければ、今の大きさ(ビット)。でなければ None。
+
+    CMの1段階目は、ある数で同じ段を延々と繰り返すことがある(2026-11-30、3205桁の数が37段目の
+    8789ビットで止まり、12時間で3700段以上回った)。
+    """
+    with open(log, "rb") as f:
+        f.seek(max(offset, os.path.getsize(log) - 200_000))
+        sizes = re.findall(rb"^Size \[ *\d+\]: *(\d+) bits", f.read(), re.M)
+    # 30段前より小さくなっていなければ詰まり(2026-11-30の例は、D=-12060955で同じ8789ビットの素数p, qの
+    # 間を往復していた: #E(F_p)=q, #E(F_q)=p の友愛対。ビット数が違う組でも捕まえられるよう、同じ値かではなく減り方で見る)
+    if len(sizes) <= STUCK_STEPS:
+        return None
+    sizes = [int(x) for x in sizes]
+    return sizes[-1] if min(sizes[-STUCK_STEPS:]) >= min(sizes[:-STUCK_STEPS]) else None   # 最小を更新していない
+
+
 def check_passed(log, offset):
     """今回の実行で書かれたログに、ecpp-mpi -c の検証成功が記録されているか。"""
     with open(log, "rb") as f:
@@ -197,8 +218,23 @@ class Worker:
                                           start_new_session=True)
             if self.stop:
                 os.killpg(self.child.pid, signal.SIGTERM)
-            rc = self.child.wait()
+            stuck, checked = None, time.monotonic()
+            while (rc := self.child.poll()) is None:
+                time.sleep(1)
+                if self.stop or time.monotonic() - checked < STUCK_CHECK_SECONDS:
+                    continue
+                checked = time.monotonic()
+                if stuck := stuck_size(name + ".log", offset):
+                    logger.error("fid %d: 1段階目が%dビット付近で%d段のあいだ小さくならないので打ち切ります", fid, stuck, STUCK_STEPS)
+                    os.killpg(self.child.pid, signal.SIGTERM)
+                    rc = self.child.wait()
+                    break
         elapsed = time.time() - start
+        if stuck:
+            self.tasks.set(fid, "failed", elapsed, f"1段階目が{stuck}ビット付近で進まない")
+            for suffix in (".cert1", ".cert2"):     # 再開しても同じ所で詰まるので、途中経過は捨てる
+                pathlib.Path(name + suffix).unlink(missing_ok=True)
+            return None
         if self.stop:
             logger.info("停止の指示で中断しました。次回、チェックポイントから再開します")
             return False
