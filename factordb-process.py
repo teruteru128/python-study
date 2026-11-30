@@ -16,6 +16,7 @@ import os
 import pathlib
 import random
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -231,9 +232,16 @@ class Worker:
                     break
         elapsed = time.time() - start
         if stuck:
-            self.tasks.set(fid, "failed", elapsed, f"1段階目が{stuck}ビット付近で進まない")
-            for suffix in (".cert1", ".cert2"):     # 再開しても同じ所で詰まるので、途中経過は捨てる
-                pathlib.Path(name + suffix).unlink(missing_ok=True)
+            # 再開しても同じ所で詰まるので、途中経過は作業ディレクトリから外す。調べられるよう stuck/<fid>/ に残す
+            keep = pathlib.Path("stuck") / str(fid)
+            keep.mkdir(parents=True, exist_ok=True)
+            for suffix in (".cert1", ".cert2"):
+                if pathlib.Path(name + suffix).exists():
+                    shutil.move(name + suffix, keep / (name + suffix))
+            shutil.copy2(name + ".log", keep / (name + ".log"))
+            (keep / "N.txt").write_text(number + "\n")
+            self.tasks.set(fid, "failed", elapsed, f"1段階目が{stuck}ビット付近で進まない(途中経過は{keep}/)")
+            logger.error("fid %d: 途中経過を %s/ に残しました", fid, keep)
             return None
         if self.stop:
             logger.info("停止の指示で中断しました。次回、チェックポイントから再開します")
