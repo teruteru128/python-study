@@ -143,7 +143,8 @@ def stuck_size(log, offset):
         f.seek(max(offset, os.path.getsize(log) - 200_000))
         sizes = re.findall(rb"^Size \[ *\d+\]: *(\d+) bits", f.read(), re.M)
     # 30段前より小さくなっていなければ詰まり(2026-11-30の例は、D=-12060955で同じ8789ビットの素数p, qの
-    # 間を往復していた: #E(F_p)=q, #E(F_q)=p の友愛対。ビット数が違う組でも捕まえられるよう、同じ値かではなく減り方で見る)
+    # 間を往復していた: F_p上の位数がq、F_q上の位数がp(4p=t^2+|D|v^2 なら 4q=(t-2)^2+|D|v^2 が自動的に成り立つ)。
+    # ビット数が違う組でも捕まえられるよう、同じ値かではなく減り方で見る)
     if len(sizes) <= STUCK_STEPS:
         return None
     sizes = [int(x) for x in sizes]
