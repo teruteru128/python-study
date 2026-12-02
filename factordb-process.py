@@ -10,6 +10,7 @@
 APIの規則: 毎秒数件・同時3本まで。429が返ったら待つ。idを1つずつ辿らない。
 """
 import argparse
+import ast
 import contextlib
 import logging
 import os
@@ -151,6 +152,71 @@ def stuck_size(log, offset):
     return sizes[-1] if min(sizes[-STUCK_STEPS:]) >= min(sizes[:-STUCK_STEPS]) else None   # 最小を更新していない
 
 
+RARE_FILE = "rare.tsv"
+RARE_HEADER = "記録日時\tfid\t桁数\t段\tNのビット数\t次の数のビット数\t余因数\t種類\n"
+
+
+def rare_steps(pari_path):
+    """PARI形式の証明書([[N, t, s, a4, [x, y]], ...])から、珍しい段を [(段, Nのビット, 次のビット, 余因数, 種類)] で返す。
+
+    位数 N+1-t = s * q で、q が次の数。余因数 s=1 の段は、同じ判別式で q から N へ戻る段が必ず作れる
+    (4N = t^2 + |D|v^2 なら 4q = (t-2)^2 + |D|v^2)ので、巡回の一歩手前になる。CM 0.4.4のMPI版は
+    次の数が大きくなる段も許すので、実際に往復して止まらなくなることがある(2026-11-30)。
+    """
+    out = []
+    for i, (n, t, s, _a4, _pt) in enumerate(ast.literal_eval(pathlib.Path(pari_path).read_text().strip())):
+        q = (n + 1 - t) // s
+        if q >= n:
+            kind = "上り"
+        elif s == 1:
+            kind = "余因数1"
+        elif q.bit_length() == n.bit_length():
+            kind = "同ビット"
+        else:
+            continue
+        out.append((i, n.bit_length(), q.bit_length(), s, kind))
+    return out
+
+
+def record_rare(fid, digits, rows, path=RARE_FILE):
+    """珍しい段を rare.tsv に追記する。記録に失敗しても、証明の流れは止めない。"""
+    if not rows:
+        return
+    try:
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
+            if new:
+                f.write(RARE_HEADER)
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+            for step, nb, qb, s, kind in rows:
+                f.write(f"{now}\t{fid}\t{digits}\t{step}\t{nb}\t{qb}\t{s}\t{kind}\n")
+        logger.info("fid %d: 珍しい段を%d件記録しました (%s)", fid, len(rows), ", ".join(sorted({r[4] for r in rows})))
+    except OSError as e:
+        logger.warning("珍しい段の記録に失敗: %s", e)
+
+
+def scan_rare(path=RARE_FILE):
+    """作業ディレクトリに残っているPARI形式の証明書を読んで、まだ記録していない分を rare.tsv に足す。"""
+    done = set()
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            done = {line.split("\t")[1] for line in f if not line.startswith("記録日時")}
+    certs = sorted(p for p in pathlib.Path(".").glob("*-cert*") if "." not in p.name)
+    found = 0
+    for p in certs:
+        fid, digits = p.name.split("-cert")
+        if fid in done:
+            continue
+        try:
+            rows = rare_steps(p)
+        except (ValueError, SyntaxError, OSError) as e:
+            logger.warning("%s を読めませんでした: %s", p, e)
+            continue
+        record_rare(int(fid), int(digits), rows, path)
+        found += len(rows)
+    logger.info("証明書%d件を調べ、珍しい段を%d件記録しました", len(certs), found)
+
+
 def check_passed(log, offset):
     """今回の実行で書かれたログに、ecpp-mpi -c の検証成功が記録されているか。"""
     with open(log, "rb") as f:
@@ -242,6 +308,7 @@ class Worker:
             shutil.copy2(name + ".log", keep / (name + ".log"))
             (keep / "N.txt").write_text(number + "\n")
             self.tasks.set(fid, "failed", elapsed, f"1段階目が{stuck}ビット付近で進まない(途中経過は{keep}/)")
+            record_rare(fid, digits, [(-1, stuck, stuck, 0, "巡回の疑い(打ち切り)")])
             logger.error("fid %d: 途中経過を %s/ に残しました", fid, keep)
             return None
         if self.stop:
@@ -262,6 +329,10 @@ class Worker:
             return None
         logger.info("証明書ができました: fid %d (%d桁、%.0f秒、%d バイト)", fid, digits, elapsed, cert.stat().st_size)
         self.tasks.set(fid, "proved", elapsed)
+        try:
+            record_rare(fid, digits, rare_steps(name))
+        except (ValueError, SyntaxError, OSError) as e:
+            logger.warning("fid %d: 証明書を読めず、珍しい段を調べられませんでした: %s", fid, e)
         for suffix in (".cert1", ".cert2"):      # 拡張子無し(PARI形式)はecpp-checkでの再検証用に残す
             pathlib.Path(name + suffix).unlink(missing_ok=True)
         return True
@@ -341,6 +412,7 @@ def main():
     p.add_argument("--no-upload", dest="upload", action="store_false", help="証明だけして送らない (後で送れる)")
     p.add_argument("--anonymous", action="store_true", help="トークン無しで送る")
     p.add_argument("--upload-only", action="store_true", help="未送信の証明書を送って終わる")
+    p.add_argument("--scan-rare", action="store_true", help="残っている証明書の珍しい段を rare.tsv に記録して終わる")
     p.add_argument("--once", action="store_true", help="1件で終わる")
     p.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = p.parse_args()
@@ -365,6 +437,9 @@ def main():
             p.error(f"トークンがありません: {TOKEN_FILE} (--no-upload か --anonymous も使えます)")
     tasks = Tasks("ecpp_tasks.db")
     worker = Worker(args, Rpc(token), tasks)
+    if args.scan_rare:
+        scan_rare()
+        return 0
     if args.upload_only:
         worker.upload_pending()
         return 0
