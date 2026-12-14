@@ -367,8 +367,32 @@ class Worker:
             else:
                 logger.error("fid %d: サーバーが受け付けませんでした: %s", fid, res)
 
+    def clean_running(self):
+        """再開前に、着手中(running)の数が他で既に証明されていないか確認する。
+        PRPでなくなっていたら途中計算を消して skipped にし、無駄な再計算を避ける。
+        確認できないときは、安全側でそのまま再開する"""
+        for fid, digits, _number, _term in self.tasks.with_status("running"):
+            if self.stop:
+                return
+            try:
+                info = self.rpc.call("get_number", {"target": {"id": fid}, "detail": 1})
+            except (RpcError, requests.RequestException, ValueError) as e:
+                logger.warning("fid %d: 再開前の状態確認ができませんでした。そのまま再開します: %s", fid, e)
+                continue
+            status = info.get("status")
+            if status == "PRP" or not status:
+                if not status:
+                    logger.warning("fid %d: 再開前チェックで状態が不明でした。そのまま再開します", fid)
+                continue
+            logger.info("fid %d は%sになっていました。途中計算を片付けて飛ばします", fid, status)
+            name = prefix(fid, digits)
+            for suffix in (".cert1", ".cert2", ".primo", ".log", ""):
+                pathlib.Path(name + suffix).unlink(missing_ok=True)
+            self.tasks.set(fid, "skipped", note=f"再開前チェック: status={status}")
+
     def run(self):
         self.upload_pending()
+        self.clean_running()
         failures = 0
         while not self.stop:
             running = self.tasks.with_status("running")
