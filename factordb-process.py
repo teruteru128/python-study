@@ -250,6 +250,13 @@ class Worker:
         known = self.tasks.known()
         mine = [x for x in nums if x["fid"] % n == k and x["fid"] not in known]
         logger.info("候補%d件のうち、担当(%d/%d)で未着手は%d件", len(nums), k, n, len(mine))
+        if mine:
+            # 桁数の小さいグループから順に片付ける(factordbを低い桁から掃除する)。
+            # 後から低い桁のPRPが増えても、primo_batchは毎回小さい順に取り直すので自動でそちらを優先する。
+            # 同じ桁数の中ではシャッフルして、他の証明者と同じ数にぶつかりにくくする
+            lo = min(x["digits"] for x in mine)
+            mine = [x for x in mine if x["digits"] == lo]
+            logger.info("最小桁%dに絞り、未着手%d件から選びます", lo, len(mine))
         random.shuffle(mine)
         for x in mine[:10]:
             fid, number = x["fid"], str(int(x["hex"], 16))
